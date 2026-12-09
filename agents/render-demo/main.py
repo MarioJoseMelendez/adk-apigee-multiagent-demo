@@ -29,17 +29,44 @@ ORDERS = {
     7: [
         {"orderId": 1041, "status": "shipped", "total": 129.90, "items": [{"productId": 3, "quantity": 2}]},
         {"orderId": 1099, "status": "pending", "total": 45.00, "items": [{"productId": 8, "quantity": 1}]},
-    ]
+    ],
+    12: [
+        {"orderId": 1102, "status": "delivered", "total": 19.90, "items": [{"productId": 11, "quantity": 1}]},
+    ],
+    21: [
+        {"orderId": 1105, "status": "pending", "total": 129.90, "items": [{"productId": 3, "quantity": 2}]},
+        {"orderId": 1110, "status": "cancelled", "total": 45.00, "items": [{"productId": 8, "quantity": 1}]},
+    ],
 }
 
 PRODUCTS = [
     {"productId": 3, "name": "Mechanical keyboard", "price": 64.95, "stock": 12},
     {"productId": 8, "name": "USB-C hub", "price": 45.00, "stock": 0},
+    {"productId": 11, "name": "USB-C cable 2m", "price": 19.90, "stock": 140},
 ]
 
 CUSTOMERS = {
     7: {"customerId": 7, "name": "Ana Perez", "email": "ana@example.com", "tier": "gold"},
+    12: {"customerId": 12, "name": "Luis Gomez", "email": "luis@example.com", "tier": "silver"},
+    21: {"customerId": 21, "name": "Marta Ruiz", "email": "marta@example.com", "tier": "gold"},
 }
+
+
+def listCustomers() -> dict:
+    """List every customer id in the sample data.
+
+    Use this whenever the user asks about a customer without giving an id,
+    so you can offer the valid ids instead of inventing one.
+
+    Returns:
+        dict: {"customers": [{"customerId": 7, "name": "Ana Perez"}, ...]}
+    """
+    return {
+        "customers": [
+            {"customerId": c["customerId"], "name": c["name"]}
+            for c in CUSTOMERS.values()
+        ]
+    }
 
 
 def listOrdersByCustomerId(customerId: int) -> dict:
@@ -74,8 +101,13 @@ order_agent = Agent(
     name="order_agent",
     model=MODEL,
     description="Order specialist: orders, line items and fulfillment status.",
-    instruction="You handle customer orders. Use listOrdersByCustomerId. Do not answer about products or profiles.",
-    tools=[listOrdersByCustomerId],
+    instruction=(
+        "You handle customer orders. Use listOrdersByCustomerId to fetch them. "
+        "There are only a few customers: if the request has no customer id, call "
+        "listCustomers and show the valid ids (7, 12, 21) with their names, then "
+        "ask which one. Never invent orders. Do not answer about products or profiles."
+    ),
+    tools=[listOrdersByCustomerId, listCustomers],
 )
 
 product_agent = Agent(
@@ -90,8 +122,11 @@ customer_agent = Agent(
     name="customer_agent",
     model=MODEL,
     description="Customer specialist: profiles and account data.",
-    instruction="You handle customer profiles. Use getCustomer.",
-    tools=[getCustomer],
+    instruction=(
+        "You handle customer profiles. Use getCustomer. If no customer id was given, "
+        "call listCustomers and show the valid ids, then ask which one."
+    ),
+    tools=[getCustomer, listCustomers],
 )
 
 supervisor = Agent(
@@ -100,6 +135,7 @@ supervisor = Agent(
     description="Coordinator that routes each request to the right specialist.",
     instruction=(
         "You coordinate three specialists: order_agent, product_agent, customer_agent. "
+        "Sample data has customers 7, 12 and 21 and three products. "
         "Transfer to the one whose domain matches the request. "
         "If a request spans several domains, transfer and let the specialist answer what it can."
     ),
