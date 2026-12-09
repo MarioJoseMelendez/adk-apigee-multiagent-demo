@@ -29,6 +29,11 @@ BASE_URL = os.environ.get("AGENT_BASE_URL", "").rstrip("/")
 ENGINE_ID = os.environ.get("AGENT_ENGINE_ID", "").strip().rsplit(":", 1)[-1].rsplit("/", 1)[-1]
 DEV_USER_ID = os.environ.get("AGENT_DEV_USER_ID", "local-dev")
 APIGEE_AGENT_API_KEY = os.environ.get("APIGEE_AGENT_API_KEY", "")
+# Demo mode: point the Agent view at a plain ADK service (agents/render-demo)
+# instead of Agent Engine behind Apigee. When set, the BFF posts {"message",
+# "sessionId"} to {RENDER_AGENT_URL}/chat and uses {"reply", "sessionId"} back.
+# Session listing/history is not available there (in-memory service).
+RENDER_AGENT_URL = os.environ.get("RENDER_AGENT_URL", "").rstrip("/")
 # TLS skip for the private/nip.io Apigee host (no publicly trusted cert).
 _INSECURE = os.environ.get("AGENT_INSECURE_TLS", "false").lower() in ("1", "true", "yes")
 
@@ -117,6 +122,23 @@ def _session_id_from(output) -> str:
     raise AgentError(f"Could not find a session id in response: {str(output)[:300]}")
 
 
+# ── Demo backend (agents/render-demo) ────────────────────────────────────────
+async def _render_turn(message: str, session_id: str | None) -> tuple[str, str | None]:
+    """One turn against a plain ADK service: POST {url}/chat -> {"reply": ...}."""
+    body: dict = {"message": message}
+    if session_id:
+        body["sessionId"] = session_id
+    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0)) as client:
+        resp = await client.post(f"{RENDER_AGENT_URL}/chat", json=body)
+    if resp.status_code >= 400:
+        raise AgentError(f"agents -> HTTP {resp.status_code}: {resp.text[:600]}")
+    data = resp.json()
+    return (
+        data.get("reply") or data.get("text") or "",
+        data.get("sessionId") or data.get("session_id") or session_id,
+    )
+
+
 # ── Public API ───────────────────────────────────────────────────────────────
 async def create_session(user_id: str) -> str:
     raw = await _post("query", "async_create_session", {"user_id": user_id})
@@ -174,6 +196,10 @@ async def agent_turn(message: str, session_id: str | None, user_id: str | None =
     {text, session_id, delegations, usage, latency_ms}."""
     user_id = user_id or DEV_USER_ID
     started = time.monotonic()
+    if RENDER_AGENT_URL:
+        text, sid = await _render_turn(message, session_id)
+        return {"text": text, "session_id": sid, "delegations": [], "usage": None,
+                "latency_ms": int((time.monotonic() - started) * 1000)}
     if not session_id:
         session_id = await create_session(user_id)
         _cache_title(session_id, message)  # first message becomes the title
@@ -262,6 +288,20 @@ async def agent_turn_stream(
     user_id = user_id or DEV_USER_ID
     started = time.monotonic()
     usage = {"prompt": 0, "output": 0, "total": 0}
+    if RENDER_AGENT_URL:
+        # Demo service answers in one shot: emit session + full text + done, so
+        # the existing UI stream keeps working unchanged.
+        try:
+            text, sid = await _render_turn(message, session_id)
+            yield {"type": "session", "session_id": sid}
+            yield {"type": "text", "text": text}
+            yield {"type": "done", "session_id": sid, "usage": None,
+                   "latency_ms": int((time.monotonic() - started) * 1000)}
+        except AgentError as e:
+            yield {"type": "error", "message": str(e)}
+        except Exception as e:  # noqa: BLE001
+            yield {"type": "error", "message": f"agent call failed: {e}"}
+        return
     try:
         if not session_id:
             session_id = await create_session(user_id)
@@ -429,6 +469,8 @@ def _events_to_turns(events) -> list:
 
 async def list_sessions(user_id: str | None = None) -> list:
     """List the current user's sessions, newest first."""
+    if RENDER_AGENT_URL:
+        return []  # the demo service keeps sessions in memory, no listing API
     user_id = user_id or DEV_USER_ID
     raw = await _post("query", "async_list_sessions", {"user_id": user_id})
     out = _unwrap_output(_parse_event_stream(raw))
@@ -484,6 +526,8 @@ async def _title_for(session_id: str, user_id: str) -> str | None:
 
 async def get_session_history(session_id: str, user_id: str | None = None) -> list:
     """Fetch a session and replay its events into chat turns for the UI."""
+    if RENDER_AGENT_URL:
+        return []
     user_id = user_id or DEV_USER_ID
     raw = await _post(
         "query", "async_get_session", {"user_id": user_id, "session_id": session_id}
@@ -495,6 +539,8 @@ async def get_session_history(session_id: str, user_id: str | None = None) -> li
 
 async def delete_session(session_id: str, user_id: str | None = None) -> None:
     """Delete a session (and drop its cached title)."""
+    if RENDER_AGENT_URL:
+        return
     user_id = user_id or DEV_USER_ID
     raw = await _post(
         "query", "async_delete_session", {"user_id": user_id, "session_id": session_id}
