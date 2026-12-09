@@ -7,10 +7,12 @@ Same supervisor + three specialists as the repo, but:
 
 Post /chat {"message": "...", "sessionId": "..."} -> {"reply": "...", "sessionId": "..."}
 """
+import logging
 import os
 import uuid
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from google.adk.agents import Agent
@@ -20,6 +22,8 @@ from google.genai import types
 
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 APP_NAME = "render_demo"
+log = logging.getLogger("agents")
+logging.basicConfig(level=logging.INFO)
 
 ORDERS = {
     7: [
@@ -112,6 +116,27 @@ class ChatRequest(BaseModel):
     sessionId: str | None = None
 
 
+@app.get("/selftest")
+async def selftest():
+    """One direct Gemini call that reports the real error (key/model diagnosis)."""
+    from google import genai
+
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        return JSONResponse({"ok": False, "error": "GEMINI_API_KEY is not set"}, status_code=500)
+    try:
+        client = genai.Client(api_key=api_key)
+        resp = await client.aio.models.generate_content(
+            model=MODEL, contents="Reply with the single word: ok"
+        )
+        return {"ok": True, "model": MODEL, "reply": (resp.text or "").strip()}
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse(
+            {"ok": False, "model": MODEL, "error": f"{type(e).__name__}: {e}"[:600]},
+            status_code=502,
+        )
+
+
 @app.get("/healthz")
 async def healthz():
     return {"status": "ok", "model": MODEL, "key": bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))}
@@ -129,8 +154,20 @@ async def chat(request: ChatRequest):
     message = types.Content(role="user", parts=[types.Part(text=request.message)])
     reply = ""
 
-    async for event in runner.run_async(user_id=userId, session_id=sessionId, new_message=message):
-        if event.is_final_response() and event.content and event.content.parts:
-            reply = "".join(part.text or "" for part in event.content.parts)
+    try:
+        async for event in runner.run_async(user_id=userId, session_id=sessionId, new_message=message):
+            if event.is_final_response() and event.content and event.content.parts:
+                reply = "".join(part.text or "" for part in event.content.parts)
+    except Exception as e:  # noqa: BLE001
+        log.exception("chat failed")
+        return JSONResponse(
+            {"error": f"{type(e).__name__}: {e}"[:600]},
+            status_code=502,
+        )
 
+    if not reply:
+        return JSONResponse(
+            {"error": "the agent produced no final text (see service logs)", "sessionId": sessionId},
+            status_code=502,
+        )
     return {"reply": reply, "sessionId": sessionId}
