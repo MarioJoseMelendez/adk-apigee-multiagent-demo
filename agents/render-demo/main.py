@@ -1,0 +1,136 @@
+"""Four ADK agents on a plain FastAPI service, without Apigee or Agent Engine.
+
+Same supervisor + three specialists as the repo, but:
+  * the model is Gemini direct (GEMINI_API_KEY), not ApigeeLlm
+  * sub-agents run in-process (sub_agents), A2A is not used
+  * the tools are plain function tools with sample data, not MCP
+
+Post /chat {"message": "...", "sessionId": "..."} -> {"reply": "...", "sessionId": "..."}
+"""
+import os
+import uuid
+
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+from google.adk.agents import Agent
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.genai import types
+
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+APP_NAME = "render_demo"
+
+ORDERS = {
+    7: [
+        {"orderId": 1041, "status": "shipped", "total": 129.90, "items": [{"productId": 3, "quantity": 2}]},
+        {"orderId": 1099, "status": "pending", "total": 45.00, "items": [{"productId": 8, "quantity": 1}]},
+    ]
+}
+
+PRODUCTS = [
+    {"productId": 3, "name": "Mechanical keyboard", "price": 64.95, "stock": 12},
+    {"productId": 8, "name": "USB-C hub", "price": 45.00, "stock": 0},
+]
+
+CUSTOMERS = {
+    7: {"customerId": 7, "name": "Ana Perez", "email": "ana@example.com", "tier": "gold"},
+}
+
+
+def listOrdersByCustomerId(customerId: int) -> dict:
+    """List the orders placed by one customer.
+
+    Args:
+        customerId: numeric customer id.
+    """
+    return {"orders": ORDERS.get(customerId, [])}
+
+
+def searchProducts(query: str) -> dict:
+    """Search the product catalog by name.
+
+    Args:
+        query: text to look for in the product name.
+    """
+    hits = [p for p in PRODUCTS if query.lower() in p["name"].lower()]
+    return {"products": hits}
+
+
+def getCustomer(customerId: int) -> dict:
+    """Return one customer profile.
+
+    Args:
+        customerId: numeric customer id.
+    """
+    return {"customer": CUSTOMERS.get(customerId)}
+
+
+order_agent = Agent(
+    name="order_agent",
+    model=MODEL,
+    description="Order specialist: orders, line items and fulfillment status.",
+    instruction="You handle customer orders. Use listOrdersByCustomerId. Do not answer about products or profiles.",
+    tools=[listOrdersByCustomerId],
+)
+
+product_agent = Agent(
+    name="product_agent",
+    model=MODEL,
+    description="Product specialist: catalog search, price and stock.",
+    instruction="You handle the product catalog. Use searchProducts.",
+    tools=[searchProducts],
+)
+
+customer_agent = Agent(
+    name="customer_agent",
+    model=MODEL,
+    description="Customer specialist: profiles and account data.",
+    instruction="You handle customer profiles. Use getCustomer.",
+    tools=[getCustomer],
+)
+
+supervisor = Agent(
+    name="supervisor",
+    model=MODEL,
+    description="Coordinator that routes each request to the right specialist.",
+    instruction=(
+        "You coordinate three specialists: order_agent, product_agent, customer_agent. "
+        "Transfer to the one whose domain matches the request. "
+        "If a request spans several domains, transfer and let the specialist answer what it can."
+    ),
+    sub_agents=[order_agent, product_agent, customer_agent],
+)
+
+app = FastAPI(title="ADK agents demo")
+session_service = InMemorySessionService()
+runner = Runner(agent=supervisor, app_name=APP_NAME, session_service=session_service)
+
+
+class ChatRequest(BaseModel):
+    message: str
+    sessionId: str | None = None
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok", "model": MODEL, "key": bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))}
+
+
+@app.post("/chat")
+async def chat(request: ChatRequest):
+    userId = "demo-user"
+    sessionId = request.sessionId or str(uuid.uuid4())
+
+    session = await session_service.get_session(app_name=APP_NAME, user_id=userId, session_id=sessionId)
+    if session is None:
+        await session_service.create_session(app_name=APP_NAME, user_id=userId, session_id=sessionId)
+
+    message = types.Content(role="user", parts=[types.Part(text=request.message)])
+    reply = ""
+
+    async for event in runner.run_async(user_id=userId, session_id=sessionId, new_message=message):
+        if event.is_final_response() and event.content and event.content.parts:
+            reply = "".join(part.text or "" for part in event.content.parts)
+
+    return {"reply": reply, "sessionId": sessionId}
