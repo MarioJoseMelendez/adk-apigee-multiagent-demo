@@ -20,7 +20,7 @@ from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 APP_NAME = "render_demo"
 log = logging.getLogger("agents")
 logging.basicConfig(level=logging.INFO)
@@ -114,6 +114,28 @@ runner = Runner(agent=supervisor, app_name=APP_NAME, session_service=session_ser
 class ChatRequest(BaseModel):
     message: str
     sessionId: str | None = None
+
+
+@app.get("/models")
+async def models():
+    """List the Gemini models this key can actually use (definitive check)."""
+    from google import genai
+
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        return JSONResponse({"ok": False, "error": "GEMINI_API_KEY is not set"}, status_code=500)
+    try:
+        client = genai.Client(api_key=api_key)
+        names = []
+        async for m in await client.aio.models.list():
+            name = (getattr(m, "name", "") or "").replace("models/", "")
+            if "gemini" in name:
+                names.append(name)
+        return {"ok": True, "configured": MODEL, "available": sorted(names)}
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse(
+            {"ok": False, "error": f"{type(e).__name__}: {e}"[:600]}, status_code=502
+        )
 
 
 @app.get("/selftest")

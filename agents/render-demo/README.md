@@ -13,7 +13,7 @@ Los mismos 4 agentes del repo, con tres cambios:
 | Var | Obligatoria | Qué hace |
 |---|---|---|
 | `GEMINI_API_KEY` | sí | key de aistudio.google.com |
-| `GEMINI_MODEL` | no | default `gemini-2.5-flash` |
+| `GEMINI_MODEL` | no | default `gemini-3.5-flash-lite` |
 
 ## Probar
 
